@@ -1,0 +1,138 @@
+"""Unit tests for ConfigStore and CallManager."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from call_state import CallManager
+from config_store import ConfigStore
+
+
+class TestConfigStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self.tmpdir.name) / "guild_settings.json"
+        self.store = ConfigStore(self.cfg_path)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_defaults(self) -> None:
+        cfg = self.store.get_guild_config(123)
+        self.assertTrue(cfg["enabled"])
+        self.assertIsNone(cfg["notify_channel_id"])
+        self.assertEqual(cfg["mention_mode"], "none")
+        self.assertIsNone(cfg["mention_role_id"])
+        self.assertEqual(cfg["excluded_vc_ids"], [])
+        self.assertEqual(cfg["cooldown_seconds"], 60)
+
+    def test_update_and_persistence_reload(self) -> None:
+        self.store.update_guild_config(
+            123,
+            enabled=False,
+            notify_channel_id=999,
+            mention_mode="role",
+            mention_role_id=555,
+            cooldown_seconds=120,
+        )
+        reloaded = ConfigStore(self.cfg_path)
+        cfg = reloaded.get_guild_config(123)
+        self.assertFalse(cfg["enabled"])
+        self.assertEqual(cfg["notify_channel_id"], 999)
+        self.assertEqual(cfg["mention_mode"], "role")
+        self.assertEqual(cfg["mention_role_id"], 555)
+        self.assertEqual(cfg["cooldown_seconds"], 120)
+
+    def test_cooldown_clamping(self) -> None:
+        self.store.update_guild_config(1, cooldown_seconds=-50)
+        self.assertEqual(self.store.get_guild_config(1)["cooldown_seconds"], 0)
+        self.store.update_guild_config(1, cooldown_seconds=9999)
+        self.assertEqual(self.store.get_guild_config(1)["cooldown_seconds"], 3600)
+
+    def test_toggle_excluded_vc(self) -> None:
+        added = self.store.toggle_excluded_vc(1, 1001)
+        self.assertTrue(added)
+        self.assertIn(1001, self.store.get_guild_config(1)["excluded_vc_ids"])
+
+        removed = self.store.toggle_excluded_vc(1, 1001)
+        self.assertFalse(removed)
+        self.assertNotIn(1001, self.store.get_guild_config(1)["excluded_vc_ids"])
+
+    def test_format_mention(self) -> None:
+        self.assertEqual(ConfigStore.format_mention({"mention_mode": "none"}), "")
+        self.assertEqual(ConfigStore.format_mention({"mention_mode": "here"}), "@here")
+        self.assertEqual(ConfigStore.format_mention({"mention_mode": "everyone"}), "@everyone")
+        self.assertEqual(
+            ConfigStore.format_mention({"mention_mode": "role", "mention_role_id": 42}),
+            "<@&42>",
+        )
+        self.assertEqual(
+            ConfigStore.format_mention({"mention_mode": "role", "mention_role_id": None}),
+            "",
+        )
+
+    def test_invalid_mention_mode_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            self.store.update_guild_config(1, mention_mode="invalid")
+
+
+class TestCallManager(unittest.TestCase):
+    def setUp(self) -> None:
+        self.manager = CallManager()
+
+    def test_multi_guild_and_multi_vc_isolation(self) -> None:
+        s_a1 = self.manager.start_session(1, 10, 100, 1001, "Alice", started_at=1000.0)
+        s_a2 = self.manager.start_session(1, 20, 100, 1002, "Bob", started_at=1005.0)
+        s_b1 = self.manager.start_session(2, 10, 200, 2001, "Carol", started_at=1010.0)
+
+        self.manager.register_vote(s_a1.message_id, "<@1>", "now")
+        self.manager.register_vote(s_a2.message_id, "<@2>", "later")
+        self.manager.register_vote(s_b1.message_id, "<@3>", "much_later")
+
+        self.assertEqual(s_a1.votes["now"], {"<@1>"})
+        self.assertEqual(s_a1.votes["later"], set())
+        self.assertEqual(s_a2.votes["later"], {"<@2>"})
+        self.assertEqual(s_b1.votes["much_later"], {"<@3>"})
+
+        # Ending guild 2 session must not touch guild 1 sessions
+        self.manager.end_session(2, 10)
+        self.assertIsNotNone(self.manager.get_active_session(1, 10))
+        self.assertIsNotNone(self.manager.get_active_session(1, 20))
+        self.assertIsNone(self.manager.get_active_session(2, 10))
+
+    def test_vote_switching_and_cancel(self) -> None:
+        s = self.manager.start_session(1, 10, 100, 500, "Alice", started_at=1000.0)
+        self.manager.register_vote(s.message_id, "<@1>", "now")
+        self.assertEqual(s.votes["now"], {"<@1>"})
+
+        self.manager.register_vote(s.message_id, "<@1>", "later")
+        self.assertEqual(s.votes["now"], set())
+        self.assertEqual(s.votes["later"], {"<@1>"})
+
+        self.manager.cancel_vote(s.message_id, "<@1>")
+        for voters in s.votes.values():
+            self.assertEqual(voters, set())
+
+    def test_end_session_blocks_further_votes(self) -> None:
+        s = self.manager.start_session(1, 10, 100, 777, "Alice", started_at=1000.0)
+        ended = self.manager.end_session(1, 10)
+        self.assertIs(ended, s)
+        self.assertTrue(s.ended)
+        self.assertIsNone(self.manager.register_vote(777, "<@1>", "now"))
+        self.assertIsNone(self.manager.cancel_vote(777, "<@1>"))
+
+    def test_cooldown_enforcement_and_expiry(self) -> None:
+        self.assertFalse(self.manager.is_on_cooldown(1, 10, 60, now=100.0))
+        self.manager.mark_notified(1, 10, now=100.0)
+        self.assertTrue(self.manager.is_on_cooldown(1, 10, 60, now=159.9))
+        self.assertFalse(self.manager.is_on_cooldown(1, 10, 60, now=160.0))
+        # Different VC is independent
+        self.assertFalse(self.manager.is_on_cooldown(1, 20, 60, now=120.0))
+        # Cooldown 0 disables check
+        self.assertFalse(self.manager.is_on_cooldown(1, 10, 0, now=100.1))
+
+
+if __name__ == "__main__":
+    unittest.main()
