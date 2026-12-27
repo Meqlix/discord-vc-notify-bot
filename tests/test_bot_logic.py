@@ -82,13 +82,10 @@ class TestConfigStore(unittest.TestCase):
             self.store.update_guild_config(1, mention_mode="invalid")
 
     def test_github_settings_survive_new_store(self) -> None:
-        remote = {}
+        remote = {"sha": "initial-sha", "content": base64.b64encode(b"{}").decode()}
 
         def request(store, method, payload=None):
             if method == "GET":
-                if not remote:
-                    from urllib.error import HTTPError
-                    raise HTTPError("", 404, "Not Found", {}, None)
                 return remote.copy()
             data = base64.b64decode(payload["content"])
             self.assertEqual(payload["branch"], "bot-config")
@@ -104,6 +101,14 @@ class TestConfigStore(unittest.TestCase):
                 second = ConfigStore(self.cfg_path)
                 self.assertEqual(second.get_guild_config(123)["notify_channel_id"], 999)
                 self.assertEqual(second.get_guild_config(123)["mention_mode"], "here")
+
+    def test_missing_github_settings_fails_on_startup(self) -> None:
+        from urllib.error import HTTPError
+
+        with patch.dict("os.environ", {"CONFIG_GITHUB_REPO": "owner/config", "CONFIG_GITHUB_TOKEN": "test-token"}):
+            with patch.object(ConfigStore, "_github_request", side_effect=HTTPError("", 404, "Not Found", {}, None)):
+                with self.assertRaises(HTTPError):
+                    ConfigStore(self.cfg_path)
 
 
 @unittest.skipUnless(importlib.util.find_spec("discord"), "discord.py is not installed")
@@ -181,3 +186,4 @@ class TestCallManager(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
