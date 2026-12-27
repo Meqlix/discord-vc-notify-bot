@@ -7,7 +7,6 @@ import base64
 import json
 import os
 import tempfile
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -68,15 +67,7 @@ class ConfigStore:
 
     def _load(self) -> None:
         if self.github_repo:
-            try:
-                item = self._github_request("GET")
-            except urllib.error.HTTPError as exc:
-                if exc.code != 404:
-                    raise RuntimeError("Failed to load GitHub configuration") from exc
-                exc.close()
-                self._data = {}
-                self._github_sha = None
-                return
+            item = self._github_request("GET")
             self._github_sha = item["sha"]
             loaded = json.loads(base64.b64decode(item["content"]).decode("utf-8"))
             if not isinstance(loaded, dict):
@@ -208,3 +199,4 @@ class ConfigStore:
             if role_id:
                 return f"<@&{int(role_id)}>"
         return ""
+
