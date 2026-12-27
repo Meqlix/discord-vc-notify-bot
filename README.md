@@ -33,7 +33,7 @@
 2. `/vcnotify mention here` — 必要に応じてメンション方式を設定（`none` / `here` / `everyone` / `role`）
 3. `/vcnotify test` — テスト通知が届けば準備完了！
 
-設定は通常 `CONFIG_PATH`（未指定時は `guild_settings.json`）の JSON ファイルに保存されます。Render 無料プランでは再デプロイ後にこのファイルが失われます。永続化する場合は、設定専用の**非公開** GitHub リポジトリを用意し、Render の環境変数に `CONFIG_GITHUB_REPO=所有者/非公開リポジトリ名`、`CONFIG_GITHUB_BRANCH=main`、`CONFIG_GITHUB_TOKEN=トークン` を設定してください。トークンは設定用リポジトリだけを選び、Contents の Read and write 権限を付与します。Bot は指定ブランチの `guild_settings.json` を起動時に読み込み、設定変更時に更新します。`CONFIG_GITHUB_BRANCH` の既定値は `bot-config` です。既に失われた設定は復元できないため、設定後に `/vcnotify channel` と `/vcnotify mention` を再実行してください。
+設定は通常 `CONFIG_PATH`（未指定時は `guild_settings.json`）の JSON ファイルに保存されます。Render 無料プランでは再デプロイ後にこのファイルが失われます。永続化する場合は、設定専用の**非公開** GitHub リポジトリを用意し、指定ブランチに `guild_settings.json` を `{}` で作成してください。Render の環境変数には `CONFIG_GITHUB_REPO=所有者/非公開リポジトリ名`、`CONFIG_GITHUB_BRANCH=main`、`CONFIG_GITHUB_TOKEN=トークン` を設定します。トークンは設定用リポジトリだけを選び、Contents の Read and write 権限を付与します。Bot は設定ファイルを起動時に読み込み、設定変更時に更新します。ファイルを読めない場合は設定なしで起動せず、エラーにします。`CONFIG_GITHUB_BRANCH` の既定値は `bot-config` です。既に失われた設定は復元できないため、設定後に `/vcnotify channel` と `/vcnotify mention` を再実行してください。
 
 ### 3. 普段の使い方（全員）
 - 誰かが **空のVCに1人目で入室** すると、自動で「📞 通話はじまったよ！」の通知が届きます。
