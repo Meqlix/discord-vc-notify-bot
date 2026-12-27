@@ -148,6 +148,7 @@ def resolve_notify_channel(
             perms = ch.permissions_for(me)
             if perms.send_messages and perms.embed_links:
                 return ch
+        return None
 
     for ch in guild.text_channels:
         perms = ch.permissions_for(me)
@@ -396,7 +397,7 @@ class VCNotifyGroup(app_commands.Group):
         channel = resolve_notify_channel(interaction.guild, cfg)
         if channel is None:
             await interaction.response.send_message(
-                "送信可能なテキストチャンネルが見つかりませんでした。Botの権限を確認してください。",
+                "設定した通知チャンネルに送信できません。チャンネルの存在とBotの権限を確認してください。",
                 ephemeral=True,
             )
             return
@@ -457,7 +458,11 @@ class VCNotifyGroup(app_commands.Group):
             if cfg["notify_channel_id"]
             else None
         )
-        notify_text = notify_ch.mention if notify_ch else "自動選択（最初に送信可能なチャンネル）"
+        notify_text = (
+            notify_ch.mention if notify_ch else
+            f"設定済み（ID: {cfg['notify_channel_id']}、チャンネルを取得できません）"
+            if cfg["notify_channel_id"] else "自動選択（最初に送信可能なチャンネル）"
+        )
 
         mention_mode = cfg["mention_mode"]
         mention_preview = ConfigStore.format_mention(cfg)

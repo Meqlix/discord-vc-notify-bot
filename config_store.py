@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import copy
+import base64
 import json
 import os
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +38,51 @@ class ConfigStore:
     def __init__(self, path: str | os.PathLike[str] | None = None) -> None:
         raw_path = path if path is not None else os.environ.get("CONFIG_PATH", "guild_settings.json")
         self.path = Path(raw_path)
+        self.github_repo = os.environ.get("CONFIG_GITHUB_REPO")
+        self.github_token = os.environ.get("CONFIG_GITHUB_TOKEN")
+        self.github_branch = os.environ.get("CONFIG_GITHUB_BRANCH", "bot-config")
+        if bool(self.github_repo) != bool(self.github_token):
+            raise ValueError("CONFIG_GITHUB_REPO and CONFIG_GITHUB_TOKEN must be set together")
+        self._github_sha: str | None = None
         self._data: dict[str, dict[str, Any]] = {}
         self._load()
 
+    def _github_request(self, method: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert self.github_repo and self.github_token
+        url = f"https://api.github.com/repos/{self.github_repo}/contents/guild_settings.json"
+        if method == "GET":
+            url += "?" + urllib.parse.urlencode({"ref": self.github_branch})
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        request = urllib.request.Request(
+            url, data=body, method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.github_token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "discord-vc-notify-bot",
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.load(response)
+
     def _load(self) -> None:
+        if self.github_repo:
+            try:
+                item = self._github_request("GET")
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise RuntimeError("Failed to load GitHub configuration") from exc
+                exc.close()
+                self._data = {}
+                self._github_sha = None
+                return
+            self._github_sha = item["sha"]
+            loaded = json.loads(base64.b64decode(item["content"]).decode("utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("GitHub configuration must be a JSON object")
+            self._data = {str(k): v for k, v in loaded.items() if isinstance(v, dict)}
+            return
         if not self.path.exists():
             self._data = {}
             return
@@ -57,6 +102,17 @@ class ConfigStore:
             self._data = {}
 
     def _save(self) -> None:
+        if self.github_repo:
+            payload: dict[str, Any] = {
+                "message": "Update VC notification settings",
+                "branch": self.github_branch,
+                "content": base64.b64encode(json.dumps(self._data, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii"),
+            }
+            if self._github_sha:
+                payload["sha"] = self._github_sha
+            result = self._github_request("PUT", payload)
+            self._github_sha = result["content"]["sha"]
+            return
         parent = self.path.parent
         parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(prefix=".guild_settings_", suffix=".tmp", dir=str(parent))
@@ -109,8 +165,17 @@ class ConfigStore:
             else:
                 cfg[key] = int(value) if value is not None else None
 
-        self._data[str(guild_id)] = cfg
-        self._save()
+        key = str(guild_id)
+        previous = self._data.get(key)
+        self._data[key] = cfg
+        try:
+            self._save()
+        except Exception:
+            if previous is None:
+                self._data.pop(key, None)
+            else:
+                self._data[key] = previous
+            raise
         return copy.deepcopy(cfg)
 
     def toggle_excluded_vc(self, guild_id: int, vc_id: int) -> bool:

@@ -33,6 +33,8 @@
 2. `/vcnotify mention here` — 必要に応じてメンション方式を設定（`none` / `here` / `everyone` / `role`）
 3. `/vcnotify test` — テスト通知が届けば準備完了！
 
+設定は通常 `CONFIG_PATH`（未指定時は `guild_settings.json`）の JSON ファイルに保存されます。Render 無料プランでは再デプロイ後にこのファイルが失われます。永続化するには Render の環境変数に `CONFIG_GITHUB_REPO=Meqlix/discord-vc-notify-bot` と `CONFIG_GITHUB_TOKEN=トークン` を設定してください。トークンには対象リポジトリの Contents 読み書き権限だけを付与します。Bot は `bot-config` ブランチの `guild_settings.json` を起動時に読み込み、設定変更時に更新します。設定 ID は公開リポジトリ上で閲覧できます。既に失われた設定は復元できないため、設定後に `/vcnotify channel` と `/vcnotify mention` を再実行してください。
+
 ### 3. 普段の使い方（全員）
 - 誰かが **空のVCに1人目で入室** すると、自動で「📞 通話はじまったよ！」の通知が届きます。
 - 通知を見た人はボタンでいつ来れるか投票できます。

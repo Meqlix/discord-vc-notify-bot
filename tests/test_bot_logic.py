@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import base64
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+import importlib.util
 
 from call_state import CallManager
 from config_store import ConfigStore
@@ -76,6 +80,47 @@ class TestConfigStore(unittest.TestCase):
     def test_invalid_mention_mode_raises(self) -> None:
         with self.assertRaises(ValueError):
             self.store.update_guild_config(1, mention_mode="invalid")
+
+    def test_github_settings_survive_new_store(self) -> None:
+        remote = {}
+
+        def request(store, method, payload=None):
+            if method == "GET":
+                if not remote:
+                    from urllib.error import HTTPError
+                    raise HTTPError("", 404, "Not Found", {}, None)
+                return remote.copy()
+            data = base64.b64decode(payload["content"])
+            self.assertEqual(payload["branch"], "bot-config")
+            if remote and payload.get("sha") != remote["sha"]:
+                raise ValueError("stale sha")
+            remote.update(sha="next-sha", content=base64.b64encode(data).decode())
+            return {"content": {"sha": remote["sha"]}}
+
+        with patch.dict("os.environ", {"CONFIG_GITHUB_REPO": "owner/config", "CONFIG_GITHUB_TOKEN": "test-token"}):
+            with patch.object(ConfigStore, "_github_request", request):
+                first = ConfigStore(self.cfg_path)
+                first.update_guild_config(123, notify_channel_id=999, mention_mode="here")
+                second = ConfigStore(self.cfg_path)
+                self.assertEqual(second.get_guild_config(123)["notify_channel_id"], 999)
+                self.assertEqual(second.get_guild_config(123)["mention_mode"], "here")
+
+
+@unittest.skipUnless(importlib.util.find_spec("discord"), "discord.py is not installed")
+class TestNotifyChannel(unittest.TestCase):
+    def test_configured_channel_never_falls_back(self) -> None:
+        from bot import resolve_notify_channel
+        configured = Mock()
+        configured.id = 10
+        configured.permissions_for.return_value = SimpleNamespace(send_messages=False, embed_links=True)
+        fallback = Mock()
+        fallback.permissions_for.return_value = SimpleNamespace(send_messages=True, embed_links=True)
+        guild = Mock(me=object(), text_channels=[fallback])
+        guild.get_channel.return_value = configured
+        with patch("bot.discord.TextChannel", type(configured)):
+            self.assertIsNone(resolve_notify_channel(guild, {"notify_channel_id": 10}))
+        guild.get_channel.return_value = None
+        self.assertIsNone(resolve_notify_channel(guild, {"notify_channel_id": 10}))
 
 
 class TestCallManager(unittest.TestCase):
