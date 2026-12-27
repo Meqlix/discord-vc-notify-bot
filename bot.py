@@ -269,21 +269,32 @@ class VCNotifyGroup(app_commands.Group):
             await interaction.response.send_message(msg, ephemeral=True)
 
     @app_commands.command(name="channel", description="VC通知を送るテキストチャンネルを設定します")
-    @app_commands.describe(channel="通知先のテキストチャンネル")
+    @app_commands.describe(channel="通知先のテキストチャンネル（省略時はコマンドを実行したチャンネル）")
     @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.guild_only()
     async def set_channel(
         self,
         interaction: discord.Interaction,
-        channel: discord.TextChannel,
+        channel: discord.TextChannel | None = None,
     ) -> None:
         assert interaction.guild is not None
+        if channel is None:
+            if not isinstance(interaction.channel, discord.TextChannel):
+                await interaction.response.send_message(
+                    "このチャンネルはテキストチャンネルではないため設定できません。通知先のチャンネルを指定してください。",
+                    ephemeral=True,
+                )
+                return
+            target = interaction.channel
+        else:
+            target = channel
+
         self.bot.config_store.update_guild_config(
             interaction.guild.id,
-            notify_channel_id=channel.id,
+            notify_channel_id=target.id,
         )
         await interaction.response.send_message(
-            f"通知チャンネルを {channel.mention} に設定しました。",
+            f"通知チャンネルを {target.mention} に設定しました。",
             ephemeral=True,
         )
 

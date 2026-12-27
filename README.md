@@ -29,7 +29,7 @@
 ### 2. 初期設定をする（サーバー管理者）
 サーバー内のテキストチャンネルで以下のコマンドを実行します。
 
-1. `/vcnotify channel #通知チャンネル` — 通知を送るチャンネルを指定
+1. `/vcnotify channel [channel]` — 通知を送るチャンネルを指定（省略するとコマンドを実行したチャンネルを自動選択）
 2. `/vcnotify mention here` — 必要に応じてメンション方式を設定（`none` / `here` / `everyone` / `role`）
 3. `/vcnotify test` — テスト通知が届けば準備完了！
 
@@ -42,7 +42,7 @@
 
 | コマンド | 権限 | 説明 |
 | --- | --- | --- |
-| `/vcnotify channel <channel>` | サーバー管理 | 通知先のテキストチャンネルを設定します |
+| `/vcnotify channel [channel]` | サーバー管理 | 通知先のテキストチャンネルを設定します（省略時は実行したチャンネルを自動選択） |
 | `/vcnotify mention <mode> [role]` | サーバー管理 | 通知時のメンション方式（`none` / `here` / `everyone` / `role`）を設定します |
 | `/vcnotify exclude <voice_channel>` | サーバー管理 | 指定したVCを通知対象から除外／解除します |
 | `/vcnotify cooldown <seconds>` | サーバー管理 | 同一VCの連続通知クールダウン秒数（0〜3600）を設定します |
