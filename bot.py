@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import sys
 import time
 from typing import Literal
@@ -195,15 +196,21 @@ class VoteView(discord.ui.View):
 
         message_id = interaction.message.id
         session = self.bot.calls.get_session_by_message(message_id)
-        expired = "この通話通知はすでに終了しているか、Bot再起動によりリセットされました。"
-        if session is None or interaction.guild_id != session.guild_id:
+        expired = "この通話通知はすでに終了しています。"
+        vc = self.bot.panel_voice_channel(interaction) if session is None else None
+        if session is None and vc is None:
+            await interaction.response.send_message(expired, ephemeral=True)
+            return
+        if session is not None and interaction.guild_id != session.guild_id:
             await interaction.response.send_message(expired, ephemeral=True)
             return
 
         await interaction.response.defer()
-        key = (session.guild_id, session.vc_id)
+        key = (interaction.guild_id, session.vc_id if session else vc.id)
         async with self.bot._voice_locks.setdefault(key, asyncio.Lock()):
-            if self.bot.calls.get_session_by_message(message_id) is not session:
+            if session is None:
+                session = self.bot.recover_session(interaction, vc)
+            if session is None or self.bot.calls.get_session_by_message(message_id) is not session:
                 await interaction.followup.send(expired, ephemeral=True)
                 return
             user = interaction.user.mention
@@ -537,6 +544,54 @@ class VCNotifyBot(commands.Bot):
         self.tree.add_command(VCNotifyGroup(self))
         synced = await self.tree.sync()
         logger.info("Synced %d slash command(s).", len(synced))
+
+    def panel_voice_channel(self, interaction: discord.Interaction) -> discord.VoiceChannel | discord.StageChannel | None:
+        message = interaction.message
+        if (interaction.guild is None or message is None or not message.embeds or
+                self.user is None or message.author.id != self.user.id):
+            return None
+        embed = message.embeds[0]
+        if embed.title != "📞 通話はじまったよ！":
+            return None
+        match = re.search(r"<#(\d+)>", embed.description or "")
+        if match is None:
+            return None
+        channel = interaction.guild.get_channel(int(match.group(1)))
+        if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+            return channel
+        return None
+
+    def recover_session(
+        self,
+        interaction: discord.Interaction,
+        vc: discord.VoiceChannel | discord.StageChannel | None,
+    ) -> CallSession | None:
+        if vc is None or not _human_members(vc) or interaction.message is None:
+            return None
+        message = interaction.message
+        current = self.calls.get_active_session(interaction.guild_id, vc.id)
+        if current is not None:
+            return current if current.message_id == message.id else None
+        embed = message.embeds[0]
+        start = next((re.search(r"<t:(\d+):", field.value) for field in embed.fields
+                      if field.name == "🕒 開始時刻"), None)
+        if start is None:
+            return None
+        starter = re.search(r"に \*\*(.*?)\*\* さんが入室", embed.description or "")
+        session = self.calls.start_session(
+            guild_id=interaction.guild_id,
+            vc_id=vc.id,
+            text_channel_id=message.channel.id,
+            message_id=message.id,
+            started_by_name=starter.group(1) if starter else "不明",
+            started_at=float(start.group(1)),
+        )
+        for key, label in CHOICES:
+            field = next((field for field in embed.fields if field.name == label), None)
+            if field:
+                session.votes[key].update(re.findall(r"<@!?\d+>", field.value))
+        logger.info("Recovered active call from notification in guild %s VC %s", interaction.guild_id, vc.id)
+        return session
 
     async def on_guild_available(self, guild: discord.Guild) -> None:
         # A reconnect may have missed the last departure.

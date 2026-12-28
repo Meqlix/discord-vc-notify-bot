@@ -252,6 +252,7 @@ class TestDiscordEvents(unittest.IsolatedAsyncioTestCase):
         self.member = SimpleNamespace(id=5, bot=False, guild=self.guild, display_name="Alice")
         self.voice = Mock(spec=bot.discord.VoiceChannel, id=10, members=[self.member])
         self.voice.name = "VC"
+        self.voice.mention = "<#10>"
         self.guild.get_channel = {10: self.voice, 20: self.channel}.get
         self.inside = SimpleNamespace(channel=self.voice)
         self.outside = SimpleNamespace(channel=None)
@@ -305,6 +306,38 @@ class TestDiscordEvents(unittest.IsolatedAsyncioTestCase):
         await self.bot.on_guild_channel_delete(self.voice)
         self.assertFalse(self.bot.calls.active_calls)
         self.assertIn("<@5>", [f.value for f in self.msg.edit.call_args.kwargs["embed"].fields])
+
+    async def test_button_recovers_active_panel_after_restart(self):
+        from bot import VoteView
+        await self.bot.on_voice_state_update(self.member, self.outside, self.inside)
+        self.msg.embeds = [self.channel.send.call_args.kwargs["embed"]]
+        self.msg.author = SimpleNamespace(id=999)
+        self.msg.channel = self.channel
+        self.bot._connection.user = SimpleNamespace(id=999)
+        self.bot.calls = CallManager()
+        interaction = SimpleNamespace(
+            message=self.msg, guild_id=1, guild=self.guild,
+            user=SimpleNamespace(mention="<@5>"), response=AsyncMock(),
+            followup=AsyncMock(), edit_original_response=AsyncMock(),
+        )
+        await VoteView(self.bot)._handle_vote(interaction, "now")
+        interaction.edit_original_response.assert_awaited_once()
+        self.assertIn("<@5>", self.bot.calls.get_session_by_message(self.msg.id).votes["now"])
+
+    async def test_button_does_not_revive_empty_panel(self):
+        from bot import VoteView
+        await self.bot.on_voice_state_update(self.member, self.outside, self.inside)
+        self.msg.embeds = [self.channel.send.call_args.kwargs["embed"]]
+        self.msg.author = SimpleNamespace(id=999)
+        self.msg.channel = self.channel
+        self.bot._connection.user = SimpleNamespace(id=999)
+        self.bot.calls = CallManager()
+        self.voice.members = []
+        interaction = SimpleNamespace(message=self.msg, guild_id=1, guild=self.guild,
+                                      response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock())
+        await VoteView(self.bot)._handle_vote(interaction, "now")
+        interaction.followup.send.assert_awaited_once()
+        self.assertFalse(self.bot.calls.active_calls)
 
     async def test_two_joins_in_same_gateway_batch_notify_once(self):
         self.guild.voice_channels = [self.voice]
