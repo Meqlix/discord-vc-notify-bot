@@ -314,11 +314,12 @@ class VCNotifyGroup(app_commands.Group):
         else:
             target = channel
 
+        await interaction.response.defer(ephemeral=True)
         await self.bot.update_guild_config(
             interaction.guild.id,
             notify_channel_id=target.id,
         )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"通知チャンネルを {target.mention} に設定しました。",
             ephemeral=True,
         )
@@ -345,13 +346,14 @@ class VCNotifyGroup(app_commands.Group):
             return
 
         role_id = role.id if (mode == "role" and role is not None) else None
+        await interaction.response.defer(ephemeral=True)
         cfg = await self.bot.update_guild_config(
             interaction.guild.id,
             mention_mode=mode,
             mention_role_id=role_id,
         )
         mention_preview = ConfigStore.format_mention(cfg) or "なし"
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"メンション設定を `{mode}`（{mention_preview}）に更新しました。",
             ephemeral=True,
         )
@@ -366,6 +368,7 @@ class VCNotifyGroup(app_commands.Group):
         voice_channel: discord.VoiceChannel,
     ) -> None:
         assert interaction.guild is not None
+        await interaction.response.defer(ephemeral=True)
         added = await self.bot.toggle_excluded_vc(
             interaction.guild.id,
             voice_channel.id,
@@ -374,7 +377,7 @@ class VCNotifyGroup(app_commands.Group):
             msg = f"{voice_channel.mention} を通知の**除外リストに追加**しました。"
         else:
             msg = f"{voice_channel.mention} を通知の**除外リストから解除**しました。"
-        await interaction.response.send_message(msg, ephemeral=True)
+        await interaction.followup.send(msg, ephemeral=True)
 
     @app_commands.command(name="cooldown", description="同じVCで連続通知しないクールダウン秒数を設定します")
     @app_commands.describe(seconds="クールダウン秒数 (0〜3600)")
@@ -386,11 +389,12 @@ class VCNotifyGroup(app_commands.Group):
         seconds: app_commands.Range[int, 0, 3600],
     ) -> None:
         assert interaction.guild is not None
+        await interaction.response.defer(ephemeral=True)
         await self.bot.update_guild_config(
             interaction.guild.id,
             cooldown_seconds=seconds,
         )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"クールダウンを **{seconds}秒** に設定しました。",
             ephemeral=True,
         )
@@ -402,12 +406,13 @@ class VCNotifyGroup(app_commands.Group):
         assert interaction.guild is not None
         cfg = self.bot.config_store.get_guild_config(interaction.guild.id)
         new_state = not cfg["enabled"]
+        await interaction.response.defer(ephemeral=True)
         await self.bot.update_guild_config(
             interaction.guild.id,
             enabled=new_state,
         )
         label = "有効" if new_state else "無効"
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"このサーバーのVC通知を **{label}** にしました。",
             ephemeral=True,
         )
@@ -440,6 +445,7 @@ class VCNotifyGroup(app_commands.Group):
         embed.set_footer(text="これは /vcnotify test によるテストメッセージです。")
 
         mention = ConfigStore.format_mention(cfg)
+        await interaction.response.defer(ephemeral=True)
         try:
             await channel.send(
                 content=mention or None,
@@ -448,13 +454,13 @@ class VCNotifyGroup(app_commands.Group):
                 allowed_mentions=make_allowed_mentions(cfg),
             )
         except (discord.Forbidden, discord.HTTPException) as exc:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"{channel.mention} への送信に失敗しました: {exc}",
                 ephemeral=True,
             )
             return
 
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"{channel.mention} にテスト通知を送信しました。",
             ephemeral=True,
         )
@@ -707,3 +713,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
