@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from typing import Literal
+from weakref import WeakValueDictionary
 
 import discord
 from discord import app_commands
@@ -15,7 +16,7 @@ from discord.ext import commands
 
 from call_state import CHOICES, CallManager, CallSession
 from config_store import ConfigStore
-from keep_alive import keep_alive
+from keep_alive import discord_ready, keep_alive
 
 try:
     from dotenv import load_dotenv
@@ -51,7 +52,7 @@ def _human_members(channel: discord.VoiceChannel | discord.StageChannel | None) 
     return [m for m in channel.members if not m.bot]
 
 
-def _embed_name_list(names: list[str], limit: int = 900) -> str:
+def _embed_name_list(names: list[str], limit: int = 900, unit: str = "人") -> str:
     if not names:
         return "なし"
     shown: list[str] = []
@@ -64,13 +65,13 @@ def _embed_name_list(names: list[str], limit: int = 900) -> str:
         length += separator + len(name)
     remaining = len(names) - len(shown)
     if remaining:
-        suffix = f"、ほか{remaining}人"
+        suffix = f"、ほか{remaining}{unit}"
         while shown and length + len(suffix) > limit:
             removed = shown.pop()
             length -= len(removed) + (1 if shown else 0)
             remaining += 1
-            suffix = f"、ほか{remaining}人"
-        return ("、".join(shown) + suffix) if shown else f"ほか{remaining}人"
+            suffix = f"、ほか{remaining}{unit}"
+        return ("、".join(shown) + suffix) if shown else f"ほか{remaining}{unit}"
     return "、".join(shown)
 
 
@@ -174,10 +175,6 @@ def resolve_notify_channel(
                 return ch
         return None
 
-    for ch in guild.text_channels:
-        perms = ch.permissions_for(me)
-        if perms.send_messages and perms.embed_links:
-            return ch
     return None
 
 
@@ -196,33 +193,35 @@ class VoteView(discord.ui.View):
         if interaction.message is None:
             return
 
-        if choice_key is None:
-            session = self.bot.calls.cancel_vote(
-                interaction.message.id,
-                interaction.user.mention,
-            )
-        else:
-            session = self.bot.calls.register_vote(
-                interaction.message.id,
-                interaction.user.mention,
-                choice_key,
-            )
-
-        if session is None:
-            await interaction.response.send_message(
-                "この通話通知はすでに終了しているか、Bot再起動によりリセットされました。",
-                ephemeral=True,
-            )
+        message_id = interaction.message.id
+        session = self.bot.calls.get_session_by_message(message_id)
+        expired = "この通話通知はすでに終了しているか、Bot再起動によりリセットされました。"
+        if session is None or interaction.guild_id != session.guild_id:
+            await interaction.response.send_message(expired, ephemeral=True)
             return
 
-        vc = interaction.guild.get_channel(session.vc_id) if interaction.guild else None
-        vc_channel = vc if isinstance(vc, (discord.VoiceChannel, discord.StageChannel)) else None
-        members = _human_members(vc_channel)
+        await interaction.response.defer()
+        key = (session.guild_id, session.vc_id)
+        async with self.bot._voice_locks.setdefault(key, asyncio.Lock()):
+            if self.bot.calls.get_session_by_message(message_id) is not session:
+                await interaction.followup.send(expired, ephemeral=True)
+                return
+            user = interaction.user.mention
+            if choice_key is None:
+                self.bot.calls.cancel_vote(message_id, user)
+            else:
+                self.bot.calls.register_vote(message_id, user, choice_key)
+            vc = interaction.guild.get_channel(session.vc_id) if interaction.guild else None
+            await interaction.edit_original_response(
+                embed=make_active_embed(session, vc, _human_members(vc)),
+            )
 
-        await interaction.response.edit_message(
-            embed=make_active_embed(session, vc_channel, members),
-            view=VoteView(self.bot),
-        )
+    @classmethod
+    def components(cls, bot: VCNotifyBot, disabled: bool = False) -> VoteView:
+        # setup_hook registers one persistent handler for all message IDs.
+        view = cls(bot, disabled)
+        view.stop()
+        return view
 
     @discord.ui.button(
         label="① 今すぐ(15分以内)",
@@ -274,7 +273,7 @@ class VCNotifyGroup(app_commands.Group):
     """Slash command group for configuring VC notifications per server."""
 
     def __init__(self, bot: VCNotifyBot) -> None:
-        super().__init__(name="vcnotify", description="VC通知Botの設定")
+        super().__init__(guild_only=True, name="vcnotify", description="VC通知Botの設定")
         self.bot = bot
 
     async def on_error(
@@ -314,6 +313,12 @@ class VCNotifyGroup(app_commands.Group):
         else:
             target = channel
 
+        if resolve_notify_channel(interaction.guild, {"notify_channel_id": target.id}) is None:
+            await interaction.response.send_message(
+                "通知先を変更できません。Bot のチャンネル閲覧、メッセージ送信、埋め込みリンクの権限を確認してください。",
+                ephemeral=True,
+            )
+            return
         await interaction.response.defer(ephemeral=True)
         await self.bot.update_guild_config(
             interaction.guild.id,
@@ -404,13 +409,9 @@ class VCNotifyGroup(app_commands.Group):
     @app_commands.guild_only()
     async def toggle_enabled(self, interaction: discord.Interaction) -> None:
         assert interaction.guild is not None
-        cfg = self.bot.config_store.get_guild_config(interaction.guild.id)
-        new_state = not cfg["enabled"]
         await interaction.response.defer(ephemeral=True)
-        await self.bot.update_guild_config(
-            interaction.guild.id,
-            enabled=new_state,
-        )
+        async with self.bot._config_lock:
+            new_state = await asyncio.to_thread(self.bot.config_store.toggle_enabled, interaction.guild.id)
         label = "有効" if new_state else "無効"
         await interaction.followup.send(
             f"このサーバーのVC通知を **{label}** にしました。",
@@ -426,7 +427,7 @@ class VCNotifyGroup(app_commands.Group):
         channel = resolve_notify_channel(interaction.guild, cfg)
         if channel is None:
             await interaction.response.send_message(
-                "設定した通知チャンネルに送信できません。チャンネルの存在とBotの権限を確認してください。",
+                "通知できません。/vcnotify channel で通知先を指定し、Bot の送信権限を確認してください。",
                 ephemeral=True,
             )
             return
@@ -450,7 +451,7 @@ class VCNotifyGroup(app_commands.Group):
             await channel.send(
                 content=mention or None,
                 embed=embed,
-                view=VoteView(self.bot, disabled=True),
+                view=VoteView.components(self.bot, disabled=True),
                 allowed_mentions=make_allowed_mentions(cfg),
             )
         except (discord.Forbidden, discord.HTTPException) as exc:
@@ -479,7 +480,7 @@ class VCNotifyGroup(app_commands.Group):
         notify_text = (
             notify_ch.mention if notify_ch else
             f"設定済み（ID: {cfg['notify_channel_id']}、チャンネルを取得できません）"
-            if cfg["notify_channel_id"] else "自動選択（最初に送信可能なチャンネル）"
+            if cfg["notify_channel_id"] else "未設定（/vcnotify channel で指定するまで通知停止）"
         )
 
         mention_mode = cfg["mention_mode"]
@@ -490,7 +491,7 @@ class VCNotifyGroup(app_commands.Group):
         for vc_id in cfg["excluded_vc_ids"]:
             vc = interaction.guild.get_channel(int(vc_id))
             excluded_mentions.append(vc.mention if vc else f"`{vc_id}`")
-        excluded_text = "、".join(excluded_mentions) if excluded_mentions else "なし"
+        excluded_text = _embed_name_list(excluded_mentions, unit="件")
 
         embed = discord.Embed(
             title="⚙️ VC通知Bot 現在の設定",
@@ -520,7 +521,8 @@ class VCNotifyBot(commands.Bot):
         self.config_store = ConfigStore()
         self.calls = CallManager()
         self._config_lock = asyncio.Lock()
-        self._voice_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        self._occupants: dict[tuple[int, int], set[int]] = {}
+        self._voice_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
 
     async def update_guild_config(self, guild_id: int, **kwargs: object) -> dict:
         async with self._config_lock:
@@ -536,21 +538,56 @@ class VCNotifyBot(commands.Bot):
         synced = await self.tree.sync()
         logger.info("Synced %d slash command(s).", len(synced))
 
+    async def on_guild_available(self, guild: discord.Guild) -> None:
+        # A reconnect may have missed the last departure.
+        for vc in [*guild.voice_channels, *guild.stage_channels]:
+            key = (guild.id, vc.id)
+            async with self._voice_locks.setdefault(key, asyncio.Lock()):
+                members = _human_members(vc)
+                self._occupants[key] = {m.id for m in members}
+                session = self.calls.get_active_session(*key)
+                if session:
+                    if members:
+                        await self._update_session_embed(guild, session, vc, members)
+                    else:
+                        await self._finalize_session(guild, vc)
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        await self.on_guild_available(guild)
+
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        for key in list(self._occupants):
+            if key[0] == guild.id:
+                async with self._voice_locks.setdefault(key, asyncio.Lock()):
+                    self._occupants.pop(key, None)
+                    self.calls.end_session(*key)
+                    self.calls.last_notified.pop(key, None)
+
+    async def on_disconnect(self) -> None:
+        discord_ready.clear()
+
+    async def on_resumed(self) -> None:
+        discord_ready.set()
+
     async def on_ready(self) -> None:
+        discord_ready.set()
         logger.info("Logged in as %s (guilds: %d)", self.user, len(self.guilds))
 
-    async def _fetch_session_message(
-        self,
-        guild: discord.Guild,
-        session: CallSession,
-    ) -> discord.Message | None:
+    @staticmethod
+    def _session_message(guild: discord.Guild, session: CallSession) -> discord.PartialMessage | None:
         channel = guild.get_channel(session.text_channel_id)
-        if not isinstance(channel, discord.TextChannel):
-            return None
-        try:
-            return await channel.fetch_message(session.message_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            return None
+        if isinstance(channel, discord.TextChannel):
+            return channel.get_partial_message(session.message_id)
+        return None
+
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        guild = channel.guild
+        if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+            key = (guild.id, channel.id)
+            async with self._voice_locks.setdefault(key, asyncio.Lock()):
+                self._occupants.pop(key, None)
+                await self._finalize_session(guild, channel)
+                self.calls.last_notified.pop(key, None)
 
     async def _update_session_embed(
         self,
@@ -559,13 +596,12 @@ class VCNotifyBot(commands.Bot):
         vc: discord.VoiceChannel | discord.StageChannel,
         members: list[discord.Member],
     ) -> None:
-        message = await self._fetch_session_message(guild, session)
+        message = self._session_message(guild, session)
         if message is None:
             return
         try:
             await message.edit(
                 embed=make_active_embed(session, vc, members),
-                view=VoteView(self),
             )
         except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
             logger.warning("Failed to update active call message in guild %s: %s", guild.id, exc)
@@ -578,14 +614,14 @@ class VCNotifyBot(commands.Bot):
         session = self.calls.end_session(guild.id, vc.id)
         if session is None:
             return
-        message = await self._fetch_session_message(guild, session)
+        message = self._session_message(guild, session)
         if message is None:
             return
         duration = time.time() - session.started_at
         try:
             await message.edit(
                 embed=make_ended_embed(session, vc.name, duration),
-                view=VoteView(self, disabled=True),
+                view=VoteView.components(self, disabled=True),
             )
         except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
             logger.warning("Failed to finalize call message in guild %s: %s", guild.id, exc)
@@ -624,10 +660,15 @@ class VCNotifyBot(commands.Bot):
 
         # Handle leaving / moving out of previous VC
         if before.channel is not None:
-            session = self.calls.get_active_session(guild.id, before.channel.id)
+            key = (guild.id, before.channel.id)
+            occupants = self._occupants.setdefault(key, {m.id for m in _human_members(before.channel)})
+            occupants.discard(member.id)
+            session = self.calls.get_active_session(*key)
             if session is not None:
                 remaining = _human_members(before.channel)
                 if not remaining:
+                    occupants.clear()
+                if not occupants:
                     await self._finalize_session(guild, before.channel)
                 else:
                     await self._update_session_embed(guild, session, before.channel, remaining)
@@ -635,16 +676,25 @@ class VCNotifyBot(commands.Bot):
         # Handle joining / moving into next VC
         if after.channel is not None:
             humans = _human_members(after.channel)
-            session = self.calls.get_active_session(guild.id, after.channel.id)
+            # Discord's cache can already include the next join when this
+            # callback runs. Use event order for the empty -> occupied edge.
+            key = (guild.id, after.channel.id)
+            occupants = self._occupants.setdefault(key, {m.id for m in humans if m.id != member.id})
+            occupants.intersection_update(m.id for m in humans)
+            was_empty = not occupants
+            if not any(m.id == member.id for m in humans):
+                return
+            occupants.add(member.id)
+            session = self.calls.get_active_session(*key)
             if session is not None:
                 await self._update_session_embed(guild, session, after.channel, humans)
                 return
 
-            if len(humans) != 1:
+            if not was_empty:
                 return
 
             cfg = self.config_store.get_guild_config(guild.id)
-            if not cfg["enabled"]:
+            if not cfg["enabled"] or not cfg["notify_channel_id"]:
                 return
             if guild.afk_channel is not None and after.channel.id == guild.afk_channel.id:
                 return
@@ -673,7 +723,7 @@ class VCNotifyBot(commands.Bot):
                 msg = await channel.send(
                     content=mention or None,
                     embed=make_active_embed(temp_session, after.channel, humans),
-                    view=VoteView(self),
+                    view=VoteView.components(self),
                     allowed_mentions=make_allowed_mentions(cfg),
                 )
             except (discord.Forbidden, discord.HTTPException) as exc:
@@ -706,11 +756,10 @@ def main() -> None:
         )
         sys.exit(1)
 
-    keep_alive()
     bot = VCNotifyBot()
+    keep_alive()
     bot.run(token)
 
 
 if __name__ == "__main__":
     main()
-

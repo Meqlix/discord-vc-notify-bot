@@ -1,11 +1,12 @@
 """Lightweight HTTP server for keeping Render web services awake."""
 
 import os
-from threading import Thread
+from threading import Event, Thread
 
 from flask import Flask, jsonify
 
 app = Flask(__name__)
+discord_ready = Event()
 
 
 @app.route("/")
@@ -16,6 +17,15 @@ def home():
 @app.route("/health")
 def health():
     return jsonify({"status": "ok"})
+
+
+@app.route("/ready")
+def ready():
+    connected = discord_ready.is_set()
+    return jsonify({
+        "status": "ready" if connected else "disconnected",
+        "revision": os.getenv("RENDER_GIT_COMMIT", "")[:12],
+    }), 200 if connected else 503
 
 
 def run():

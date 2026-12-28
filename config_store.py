@@ -7,9 +7,11 @@ import base64
 import json
 import os
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 VALID_MENTION_MODES = ("none", "here", "everyone", "role")
@@ -44,6 +46,7 @@ class ConfigStore:
             raise ValueError("CONFIG_GITHUB_REPO and CONFIG_GITHUB_TOKEN must be set together")
         self._github_sha: str | None = None
         self._data: dict[str, dict[str, Any]] = {}
+        self._write_lock = Lock()
         self._load()
 
     def _github_request(self, method: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -68,36 +71,23 @@ class ConfigStore:
     def _load(self) -> None:
         if self.github_repo:
             item = self._github_request("GET")
-            self._github_sha = item["sha"]
             loaded = json.loads(base64.b64decode(item["content"]).decode("utf-8"))
-            if not isinstance(loaded, dict):
-                raise ValueError("GitHub configuration must be a JSON object")
-            self._data = {str(k): v for k, v in loaded.items() if isinstance(v, dict)}
-            return
-        if not self.path.exists():
-            self._data = {}
-            return
-        try:
-            content = self.path.read_text(encoding="utf-8").strip()
-            if not content:
-                self._data = {}
-                return
-            loaded = json.loads(content)
-            if isinstance(loaded, dict):
-                self._data = {
-                    str(k): v for k, v in loaded.items() if isinstance(v, dict)
-                }
-            else:
-                self._data = {}
-        except (OSError, json.JSONDecodeError):
-            self._data = {}
+        elif self.path.exists():
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+        else:
+            loaded = {}
+        if not isinstance(loaded, dict) or not all(isinstance(v, dict) for v in loaded.values()):
+            raise ValueError("Invalid guild settings file")
+        if self.github_repo:
+            self._github_sha = item["sha"]
+        self._data = loaded
 
-    def _save(self) -> None:
+    def _save(self, data: dict[str, dict[str, Any]]) -> None:
         if self.github_repo:
             payload: dict[str, Any] = {
                 "message": "Update VC notification settings",
                 "branch": self.github_branch,
-                "content": base64.b64encode(json.dumps(self._data, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii"),
+                "content": base64.b64encode(json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii"),
             }
             if self._github_sha:
                 payload["sha"] = self._github_sha
@@ -109,7 +99,7 @@ class ConfigStore:
         fd, tmp_path = tempfile.mkstemp(prefix=".guild_settings_", suffix=".tmp", dir=str(parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, self.path)
@@ -138,7 +128,10 @@ class ConfigStore:
         return merged
 
     def update_guild_config(self, guild_id: int, **kwargs: Any) -> dict[str, Any]:
-        """Update one or more settings for a guild and persist atomically."""
+        with self._write_lock:
+            return self._update(guild_id, **kwargs)
+
+    def _update(self, guild_id: int, **kwargs: Any) -> dict[str, Any]:
         cfg = self.get_guild_config(guild_id)
         for key, value in kwargs.items():
             if key not in DEFAULT_GUILD_CONFIG:
@@ -157,23 +150,30 @@ class ConfigStore:
                 cfg[key] = int(value) if value is not None else None
 
         key = str(guild_id)
-        previous = self._data.get(key)
-        self._data[key] = cfg
+        # Readers keep using the previous snapshot until the write succeeds.
+        pending = {**self._data, key: cfg}
         try:
-            self._save()
-        except Exception:
-            if previous is None:
-                self._data.pop(key, None)
-            else:
-                self._data[key] = previous
+            self._save(pending)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 409:
+                # Refresh the SHA and settings before the next command. Never
+                # replay a stale toggle over another writer's changes.
+                self._load()
             raise
+        self._data = pending
         return copy.deepcopy(cfg)
 
-    def toggle_excluded_vc(self, guild_id: int, vc_id: int) -> bool:
-        """Toggle a voice channel in the exclusion list.
+    def toggle_enabled(self, guild_id: int) -> bool:
+        with self._write_lock:
+            enabled = not self.get_guild_config(guild_id)["enabled"]
+            return self._update(guild_id, enabled=enabled)["enabled"]
 
-        Returns True if the VC was added (now excluded), False if removed.
-        """
+    def toggle_excluded_vc(self, guild_id: int, vc_id: int) -> bool:
+        with self._write_lock:
+            return self._toggle_excluded_vc(guild_id, vc_id)
+
+    def _toggle_excluded_vc(self, guild_id: int, vc_id: int) -> bool:
         cfg = self.get_guild_config(guild_id)
         excluded: list[int] = cfg["excluded_vc_ids"]
         vc_id_int = int(vc_id)
@@ -183,7 +183,7 @@ class ConfigStore:
         else:
             excluded.append(vc_id_int)
             added = True
-        self.update_guild_config(guild_id, excluded_vc_ids=excluded)
+        self._update(guild_id, excluded_vc_ids=excluded)
         return added
 
     @staticmethod
@@ -199,4 +199,3 @@ class ConfigStore:
             if role_id:
                 return f"<@&{int(role_id)}>"
         return ""
-
