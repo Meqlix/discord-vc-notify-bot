@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 import base64
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -113,6 +114,26 @@ class TestConfigStore(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("discord"), "discord.py is not installed")
 class TestNotifyChannel(unittest.TestCase):
+    def test_large_voice_channel_stays_within_embed_limits(self) -> None:
+        from bot import make_active_embed, make_ended_embed
+
+        session = self._large_session()
+        members = [SimpleNamespace(display_name="参加者" + str(i) * 8) for i in range(250)]
+        active = make_active_embed(session, None, members)
+        ended = make_ended_embed(session, "VC", 60)
+        for embed in (active, ended):
+            self.assertTrue(all(len(field.value) <= 1024 for field in embed.fields))
+            self.assertLessEqual(len(embed), 6000)
+
+    @staticmethod
+    def _large_session():
+        from call_state import CallSession
+
+        session = CallSession(1, 10, 20, 30, "starter", 1000.0)
+        for voters in session.votes.values():
+            voters.update(f"<@{i}>" for i in range(250))
+        return session
+
     def test_configured_channel_never_falls_back(self) -> None:
         from bot import resolve_notify_channel
         configured = Mock()
@@ -126,6 +147,41 @@ class TestNotifyChannel(unittest.TestCase):
             self.assertIsNone(resolve_notify_channel(guild, {"notify_channel_id": 10}))
         guild.get_channel.return_value = None
         self.assertIsNone(resolve_notify_channel(guild, {"notify_channel_id": 10}))
+
+    def test_voice_events_for_same_channel_are_serialized(self) -> None:
+        from bot import VCNotifyBot
+
+        class FakeBot:
+            _voice_locks = {}
+
+            def __init__(self):
+                self.entered = asyncio.Event()
+                self.release = asyncio.Event()
+                self.order = []
+
+            async def _handle_voice_state_update(self, member, before, after):
+                self.order.append("start")
+                if len(self.order) == 1:
+                    self.entered.set()
+                    await self.release.wait()
+                self.order.append("end")
+
+        async def scenario():
+            fake = FakeBot()
+            voice = SimpleNamespace(id=10)
+            member = SimpleNamespace(bot=False, guild=SimpleNamespace(id=1))
+            before = SimpleNamespace(channel=None)
+            after = SimpleNamespace(channel=voice)
+            first = asyncio.create_task(VCNotifyBot.on_voice_state_update(fake, member, before, after))
+            await fake.entered.wait()
+            second = asyncio.create_task(VCNotifyBot.on_voice_state_update(fake, member, before, after))
+            await asyncio.sleep(0)
+            self.assertEqual(fake.order, ["start"])
+            fake.release.set()
+            await asyncio.gather(first, second)
+            self.assertEqual(fake.order, ["start", "end", "start", "end"])
+
+        asyncio.run(scenario())
 
 
 class TestCallManager(unittest.TestCase):

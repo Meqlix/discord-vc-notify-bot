@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -50,6 +51,29 @@ def _human_members(channel: discord.VoiceChannel | discord.StageChannel | None) 
     return [m for m in channel.members if not m.bot]
 
 
+def _embed_name_list(names: list[str], limit: int = 900) -> str:
+    if not names:
+        return "なし"
+    shown: list[str] = []
+    length = 0
+    for name in names:
+        separator = 1 if shown else 0
+        if length + separator + len(name) > limit:
+            break
+        shown.append(name)
+        length += separator + len(name)
+    remaining = len(names) - len(shown)
+    if remaining:
+        suffix = f"、ほか{remaining}人"
+        while shown and length + len(suffix) > limit:
+            removed = shown.pop()
+            length -= len(removed) + (1 if shown else 0)
+            remaining += 1
+            suffix = f"、ほか{remaining}人"
+        return ("、".join(shown) + suffix) if shown else f"ほか{remaining}人"
+    return "、".join(shown)
+
+
 def make_active_embed(
     session: CallSession,
     vc: discord.VoiceChannel | discord.StageChannel | None,
@@ -64,7 +88,7 @@ def make_active_embed(
     )
 
     if members:
-        member_text = "、".join(m.display_name for m in members)
+        member_text = _embed_name_list([m.display_name for m in members])
         embed.add_field(
             name=f"👥 現在の参加者 ({len(members)}人)",
             value=member_text,
@@ -85,7 +109,7 @@ def make_active_embed(
 
     for key, label in CHOICES:
         voters = sorted(session.votes.get(key, set()))
-        value = "、".join(voters) if voters else "なし"
+        value = _embed_name_list(voters)
         embed.add_field(name=label, value=value, inline=False)
 
     return embed
@@ -114,7 +138,7 @@ def make_ended_embed(
     for key, label in CHOICES:
         voters = sorted(session.votes.get(key, set()))
         if voters:
-            embed.add_field(name=label, value="、".join(voters), inline=False)
+            embed.add_field(name=label, value=_embed_name_list(voters), inline=False)
     return embed
 
 
@@ -290,7 +314,7 @@ class VCNotifyGroup(app_commands.Group):
         else:
             target = channel
 
-        self.bot.config_store.update_guild_config(
+        await self.bot.update_guild_config(
             interaction.guild.id,
             notify_channel_id=target.id,
         )
@@ -321,7 +345,7 @@ class VCNotifyGroup(app_commands.Group):
             return
 
         role_id = role.id if (mode == "role" and role is not None) else None
-        cfg = self.bot.config_store.update_guild_config(
+        cfg = await self.bot.update_guild_config(
             interaction.guild.id,
             mention_mode=mode,
             mention_role_id=role_id,
@@ -342,7 +366,7 @@ class VCNotifyGroup(app_commands.Group):
         voice_channel: discord.VoiceChannel,
     ) -> None:
         assert interaction.guild is not None
-        added = self.bot.config_store.toggle_excluded_vc(
+        added = await self.bot.toggle_excluded_vc(
             interaction.guild.id,
             voice_channel.id,
         )
@@ -362,7 +386,7 @@ class VCNotifyGroup(app_commands.Group):
         seconds: app_commands.Range[int, 0, 3600],
     ) -> None:
         assert interaction.guild is not None
-        self.bot.config_store.update_guild_config(
+        await self.bot.update_guild_config(
             interaction.guild.id,
             cooldown_seconds=seconds,
         )
@@ -378,7 +402,7 @@ class VCNotifyGroup(app_commands.Group):
         assert interaction.guild is not None
         cfg = self.bot.config_store.get_guild_config(interaction.guild.id)
         new_state = not cfg["enabled"]
-        self.bot.config_store.update_guild_config(
+        await self.bot.update_guild_config(
             interaction.guild.id,
             enabled=new_state,
         )
@@ -402,16 +426,14 @@ class VCNotifyGroup(app_commands.Group):
             )
             return
 
-        test_session = self.bot.calls.start_session(
+        test_session = CallSession(
             guild_id=interaction.guild.id,
             vc_id=0,
             text_channel_id=channel.id,
             message_id=0,
             started_by_name=interaction.user.display_name,
+            started_at=time.time(),
         )
-        # Do not leave the synthetic vc_id=0 entry active
-        self.bot.calls.end_session(interaction.guild.id, 0)
-        test_session.ended = False
 
         embed = make_active_embed(test_session, None, [])
         embed.title = "🧪 テスト通知（通話はじまったよ！）"
@@ -419,22 +441,12 @@ class VCNotifyGroup(app_commands.Group):
 
         mention = ConfigStore.format_mention(cfg)
         try:
-            msg = await channel.send(
+            await channel.send(
                 content=mention or None,
                 embed=embed,
-                view=VoteView(self.bot),
+                view=VoteView(self.bot, disabled=True),
                 allowed_mentions=make_allowed_mentions(cfg),
             )
-            session = self.bot.calls.start_session(
-                guild_id=interaction.guild.id,
-                vc_id=0,
-                text_channel_id=channel.id,
-                message_id=msg.id,
-                started_by_name=interaction.user.display_name,
-            )
-            # Keep message interactive by not marking ended; clear vc_id=0 active key only
-            self.bot.calls.active_calls.pop((interaction.guild.id, 0), None)
-            session.ended = False
         except (discord.Forbidden, discord.HTTPException) as exc:
             await interaction.response.send_message(
                 f"{channel.mention} への送信に失敗しました: {exc}",
@@ -501,6 +513,16 @@ class VCNotifyBot(commands.Bot):
 
         self.config_store = ConfigStore()
         self.calls = CallManager()
+        self._config_lock = asyncio.Lock()
+        self._voice_locks: dict[tuple[int, int], asyncio.Lock] = {}
+
+    async def update_guild_config(self, guild_id: int, **kwargs: object) -> dict:
+        async with self._config_lock:
+            return await asyncio.to_thread(self.config_store.update_guild_config, guild_id, **kwargs)
+
+    async def toggle_excluded_vc(self, guild_id: int, vc_id: int) -> bool:
+        async with self._config_lock:
+            return await asyncio.to_thread(self.config_store.toggle_excluded_vc, guild_id, vc_id)
 
     async def setup_hook(self) -> None:
         self.add_view(VoteView(self))
@@ -572,6 +594,25 @@ class VCNotifyBot(commands.Bot):
             return
         if before.channel == after.channel:
             return
+
+        keys = sorted({(member.guild.id, channel.id) for channel in (before.channel, after.channel) if channel is not None})
+        locks = [self._voice_locks.setdefault(key, asyncio.Lock()) for key in keys]
+        acquired: list[asyncio.Lock] = []
+        try:
+            for lock in locks:
+                await lock.acquire()
+                acquired.append(lock)
+            await self._handle_voice_state_update(member, before, after)
+        finally:
+            for lock in reversed(acquired):
+                lock.release()
+
+    async def _handle_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
 
         guild = member.guild
 
